@@ -5,7 +5,10 @@ import type { OptimizeReport } from '../src/engine/optimize.js';
 import {
   archiveRoot,
   compactionNote,
+  countCompactionNotes,
+  isCompactionNote,
   outsideWebRoot,
+  personAsked,
   projectRoot,
   rawSessionLogPath,
   rechain,
@@ -261,6 +264,46 @@ describe('compactionNote / withCompactionNote', () => {
     expect(messages[1]!.role).toBe('user');
   });
 
+  // Every compaction used to insert its note and leave the last one in place,
+  // and they all go in at the same spot: a session on this machine held three
+  // in a row by 2026-11-08, shown in the chat as things the user had said.
+  it('a new note replaces the notes earlier compactions left, however many', () => {
+    const older = `[lossless-compact] This conversation was compacted at 2026-11-08T20:01:41.351Z (compaction c_mw89d319): 17 tool interactions were removed.`;
+    const summarizedNote = `[lossless-compact] This conversation was compacted at 2026-11-18T12:50:57.797Z by Claude Code's built-in summary;`;
+    expect(isCompactionNote({ role: 'user', text: older, toolUses: [] })).toBe(true);
+    expect(isCompactionNote({ role: 'user', text: summarizedNote, toolUses: [] })).toBe(true);
+    // Not a note: the same words from the assistant, and a user message that
+    // merely quotes one while carrying a tool result.
+    expect(isCompactionNote({ role: 'assistant', text: older, toolUses: [] })).toBe(false);
+    expect(
+      isCompactionNote({ role: 'user', text: older, toolUses: [], toolResults: [{ tool_use_id: 't', text: 'x', isError: false }] }),
+    ).toBe(false);
+
+    const before = [
+      { role: 'user' as const, text: 'first', toolUses: [] },
+      { role: 'user' as const, text: older, toolUses: [] },
+      { role: 'user' as const, text: summarizedNote, toolUses: [] },
+      { role: 'assistant' as const, text: 'work', toolUses: [] },
+    ];
+    expect(countCompactionNotes(before)).toBe(2);
+    expect(withCompactionNote(before, 'NOTE').map((m) => m.text)).toEqual(['first', 'NOTE', 'work']);
+  });
+
+  it('the note says where the snapshots of the compactions it replaced are', () => {
+    const note = compactionNote({
+      at: '2026-09-20T00:00:00.000Z',
+      compactionId: 'c_2',
+      report,
+      archiveDir: 'C:/proj/.lossless-compact',
+      earlier: 2,
+    });
+    expect(note).toContain('replaces 2 from earlier compactions of this session');
+    expect(note).toContain('C:/proj/.lossless-compact/snapshots/');
+    expect(compactionNote({ at: '2026-09-20T00:00:00.000Z', compactionId: 'c_1', report, archiveDir: 'C:/proj/.lossless-compact' })).not.toContain(
+      'replaces',
+    );
+  });
+
   it('the summarized variant says the summary is a paraphrase and still points at every copy', () => {
     const note = compactionNote({
       at: '2026-09-20T00:00:00.000Z',
@@ -303,6 +346,36 @@ describe('compactionNote / withCompactionNote', () => {
     expect(messages[0]).toBe(summary);
     expect(messages[2]).toBe(recent);
     expect(withCompactionNoteSession([], 'NOTE').map((m) => m.text)).toEqual(['NOTE']);
+  });
+
+  it('withCompactionNoteSession also clears the notes earlier compactions left', () => {
+    const summary = { role: 'assistant' as const, text: 'summary', toolUses: [], handle: 'h1' };
+    const stale = { role: 'user' as const, text: '[lossless-compact] This conversation was compacted at X (compaction c_1): 2 tool interactions.', toolUses: [] };
+    const recent = { role: 'user' as const, text: 'recent', toolUses: [], handle: 'h2' };
+    expect(withCompactionNoteSession([summary, stale, recent], 'NOTE').map((m) => m.text)).toEqual(['summary', 'NOTE', 'recent']);
+  });
+});
+
+describe('personAsked', () => {
+  it('searches the archive for the person’s own prompts', () => {
+    expect(personAsked({ kind: 'composer' })).toBe(true);
+    expect(personAsked({ kind: 'bridge' })).toBe(true);
+  });
+
+  it('leaves machinery alone: a plugin’s own /compact, a schedule, a peer, the SDK', () => {
+    for (const kind of ['plugin', 'sdk', 'scheduled-trigger', 'task-notification', 'peer', 'auto-continuation']) {
+      expect(personAsked({ kind })).toBe(false);
+    }
+  });
+
+  // The plugin runs on hosts older than the declarations it ships with
+  // (2.1.274 vs the 2.1.268 installed here), so an origin it has never heard
+  // of, or none at all, must not quietly turn retrieval off everywhere.
+  it('keeps retrieval when the host stamps no origin, or one it does not know', () => {
+    expect(personAsked(undefined)).toBe(true);
+    expect(personAsked({})).toBe(true);
+    expect(personAsked({ kind: 'something-new' })).toBe(true);
+    expect(personAsked({ kind: 'unclassified' })).toBe(true);
   });
 });
 

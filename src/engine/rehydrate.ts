@@ -8,15 +8,27 @@ import type { ArchiveRecord, ArchiveStore } from '../archive/types.js';
  * along; every block names its archive id and when it was archived.
  */
 export interface RehydrateOptions {
-  /** Characters of retrieved content per turn. Default 6000. */
+  /** Characters of retrieved content per turn. Default 2000. */
   budgetChars?: number;
-  /** Least lexical relevance to consider (share of query terms found). Default 0.34. */
+  /** Least lexical relevance to consider (share of query terms found). Default 0.5. */
   minScore?: number;
-  /** Most records per turn. Default 3. */
+  /** Most records per turn. Default 2. */
   limit?: number;
   /** Prompts shorter than this (in characters) are not searched. Default 12. */
   minPromptChars?: number;
 }
+
+/**
+ * A prompt the person never wrote. Claude Code hands a slash command to the
+ * model as `<command-name>/compact</command-name>` with its message and args,
+ * and the plugin submits one itself when the host refuses `$.session.compact()`
+ * (see `startCompaction`). The envelope's own words — command, name, compact,
+ * message, args — are generic enough to score against almost anything, so
+ * searching with it returns whatever the archive happens to hold. Measured
+ * 2026-12-01 against this machine's archive: the `/compact` envelope pulled
+ * ~5,800 characters of unrelated content into 28 of 64 sessions tried.
+ */
+const COMMAND_ENVELOPE = /^<command-(?:name|message|args)>/;
 
 export interface Rehydration {
   records: ArchiveRecord[];
@@ -115,11 +127,21 @@ export async function rehydrateForPrompt(
   prompt: string,
   options: RehydrateOptions = {},
 ): Promise<Rehydration> {
-  const budget = options.budgetChars ?? 6000;
-  const minScore = options.minScore ?? 0.34;
-  const limit = options.limit ?? 3;
+  const budget = options.budgetChars ?? 2000;
+  // 0.5 is the floor `rankRecords` gives a record that matched one of the
+  // prompt's own rare words whole, and that is the whole rule: below it the
+  // match is prose and coincidence. It is deliberately not higher. Measured
+  // on 188 real prompts from 40 archived sessions (2026-12-01), 131 of the
+  // top hits sat exactly on that floor — and so does the case this feature
+  // exists for, "can't reach Postgres" finding POSTGRES_PORT=54329. Raising
+  // the bar to 0.55 cut firing from 98% to 21% but took that case with it,
+  // and so did requiring two rare words. Lexical score cannot tell a small
+  // env dump matched on one word from a 7 KB tool result matched on one word;
+  // `budgetChars` is what keeps the second from costing much.
+  const minScore = options.minScore ?? 0.5;
+  const limit = options.limit ?? 2;
   const text = prompt.trim();
-  if (text.length < (options.minPromptChars ?? 12) || text.startsWith('/')) {
+  if (text.length < (options.minPromptChars ?? 12) || text.startsWith('/') || COMMAND_ENVELOPE.test(text)) {
     return { records: [], blocks: [], chars: 0 };
   }
   const found = await archive.search(text, { sessionId, limit: limit * 3 });
@@ -133,8 +155,10 @@ export async function rehydrateForPrompt(
     const record = await archive.get(summary.id);
     if (!record) continue;
     const room = budget - chars;
-    if (room < 200) break;
-    // The wrapper and the excerpt markers are not content; leave them room.
+    // The wrapper and the excerpt markers cost ~320 characters, so below this
+    // a second record arrives as a stub of a hundred-odd characters: all
+    // provenance, no content, and still a block in the prompt. Stop instead.
+    if (room < 800) break;
     const block = retrievedBlock(record, Math.min(Math.max(100, room - 320), record.content.length), terms);
     chosen.push(record);
     blocks.push(block);

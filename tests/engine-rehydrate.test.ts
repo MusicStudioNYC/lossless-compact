@@ -116,6 +116,26 @@ describe('rehydrateForPrompt', () => {
     expect((await rehydrateForPrompt(archive, 's1', 'Write a haiku about autumn leaves falling')).blocks).toEqual([]);
   });
 
+  // The envelope Claude Code hands the model for a slash command, which the
+  // plugin submits itself when the host refuses `$.session.compact()`. It does
+  // not start with `/`, so the slash guard above never saw it, and its own
+  // words scored against whatever the archive held: measured 2026-12-01, it
+  // pulled ~5,800 characters of unrelated content into 28 of 64 sessions.
+  it('retrieves nothing for a slash command envelope the person never wrote', async () => {
+    const archive = new MemoryArchive([record('e_c', 'the command message args compact postgres report')]);
+    const envelope = '<command-name>/compact</command-name>\n        <command-message>compact</command-message>\n        <command-args></command-args>';
+    expect((await rehydrateForPrompt(archive, 's1', envelope)).blocks).toEqual([]);
+    expect((await rehydrateForPrompt(archive, 's1', '<command-message>compact</command-message>')).blocks).toEqual([]);
+  });
+
+  it('stops rather than adding a record as a stub with no room for content', async () => {
+    const archive = new MemoryArchive(all);
+    // Room for one block and a sliver: the sliver is all wrapper, so it is left out.
+    const found = await rehydrateForPrompt(archive, 's1', 'Postgres connection refused on the API server', { budgetChars: 700 });
+    expect(found.blocks.length).toBeLessThanOrEqual(1);
+    for (const block of found.blocks) expect(block.length).toBeGreaterThan(320);
+  });
+
   it('truncates a record that does not fit the budget and points at /lossless show', async () => {
     const big = record('e_99', 'zod '.repeat(2000), { metadata: { tool: 'Bash', command: 'npm ls' } });
     const archive = new MemoryArchive([...all, big]);

@@ -1,6 +1,6 @@
 {
   "name": "lossless-compact",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "Lossless compaction for Claude Code: nothing is summarized; everything removed is archived verbatim with provenance and restorable by id (Jev or a local ruleset). /lossless to inspect and restore.",
   "license": "MIT",
   "userConfig": {
@@ -66,8 +66,8 @@
     "retrieveBudgetChars": {
       "type": "number",
       "title": "Retrieval budget (chars)",
-      "description": "Most characters of archived content retrieved per prompt (the host caps all hidden context at 32000).",
-      "default": 6000
+      "description": "Most characters of archived content retrieved per prompt (the host caps all hidden context at 32000). The app draws each retrieval as a visible block above the prompt, so this is deliberately small.",
+      "default": 2000
     },
     "snapshot": {
       "type": "boolean",

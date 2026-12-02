@@ -322,9 +322,9 @@ Archive ids appear in the stubs the model sees, e.g.
 | `markRemovedCalls` | false | Marker in a message whose tool calls were archived. Off because the app shows each one as a chat message; the compaction note says it once instead |
 | `archiveDir` | `.lossless-compact` | Where the archive and snapshots live: relative to the git repository's root (the working directory outside a repo, never inside `public_html`, `htdocs` or `wwwroot`), or absolute |
 | `snapshot` | true | Write the exact pre-compaction transcript to `.lossless-compact/snapshots/` |
-| `noteRemoved` | true | Insert one message into the compacted transcript saying what was removed and where the snapshot, archive and raw session log are |
+| `noteRemoved` | true | Insert one message into the compacted transcript saying what was removed and where the snapshot, archive and raw session log are. One, not one per compaction: a new note replaces the previous session's |
 | `verbose` | false | Log the full compaction report (actions, protections, every per-call classifier score) and archive ids; off, each compaction or retrieval logs one plain line |
-| `autoRetrieve` / `retrieveBudgetChars` | true / 6000 | Search the archive before each prompt and hand the model the best exact matches |
+| `autoRetrieve` / `retrieveBudgetChars` | true / 2000 | Search the archive before a prompt **the person wrote** (never a slash-command envelope, a schedule or a peer) and hand the model the best exact matches, at most two. It fires often, so the budget is small; `autoRetrieve: false` turns it off |
 | `compactAtTokens` | 120000 | Live context size that triggers auto-compaction (0 = off) |
 | `compactAtPercent` | 0 | Optional second trigger as a share of the model window (0 = off) |
 | `minReductionRatio` | 0.25 | Below this the built-in summary is used instead |

@@ -80,7 +80,15 @@ const DEFAULTS = {
   // ...]" lines. The compaction note tells the model the same thing once.
   markRemovedCalls: false,
   autoRetrieve: true,
-  retrieveBudgetChars: 6000,
+  // 6000 until 0.7.2. The desktop app draws every block the hook attaches as
+  // a "Prompt from the lossless-compact plugin" card in the chat rather than
+  // as hidden context, and retrieval fires on nearly every prompt (measured
+  // 2026-12-01: 184 of 188 real prompts), so this budget put a screenful of
+  // old tool output above most of them. How often it fires could not be cut
+  // without losing the matches worth having (see docs/follow-ups.md), so what
+  // it costs when it fires is the lever: with `limit` 2, at most 2000
+  // characters, which is the whole of most archived records anyway.
+  retrieveBudgetChars: 2000,
   compactAtTokens: 120_000,
   /** The percent trigger is off unless set; `compactAtTokens` is the default trigger. */
   compactAtPercent: 0,
@@ -577,6 +585,12 @@ export function compactionNote(details: {
   summarized?: boolean;
   /** `noKeyNotice`: why the ruleset ran, when it ran for want of a key. */
   classifierNote?: string;
+  /**
+   * How many earlier compaction notes this one replaces. Their snapshots are
+   * still on disk, so the note says where to find them rather than leaving
+   * them stacked above it.
+   */
+  earlier?: number;
 }): string {
   const { tokens, messages, classifier, ms } = details.report;
   const removed = archivedUnits(details.report);
@@ -607,15 +621,59 @@ export function compactionNote(details: {
   if (details.rawLogPath) {
     lines.push(`- Raw Claude Code session log, never modified by compaction: ${details.rawLogPath}`);
   }
+  if (details.earlier && details.earlier > 0) {
+    lines.push(
+      `This note replaces ${details.earlier} from earlier compaction${details.earlier === 1 ? '' : 's'} of this session; nothing of theirs was lost, their snapshots sit beside this one under ${details.archiveDir}/snapshots/.`,
+    );
+  }
   lines.push('The user can also run /lossless why <id>, /lossless show <id> or /lossless restore <id>.');
   return lines.join('\n');
 }
 
-/** The compacted transcript with the note inserted after the pinned first message. */
+/**
+ * The opening of every compaction note, the one part of it that never varies:
+ * how an earlier compaction's note is recognised in a transcript being
+ * compacted again. Both shapes (lossless and summarized) start with it.
+ */
+const NOTE_PREFIX = '[lossless-compact] This conversation was compacted';
+
+/**
+ * A note left by an earlier compaction of this session. It is matched on its
+ * own opening rather than on identity because by now it has been through the
+ * engine and back as ordinary message text.
+ */
+export function isCompactionNote(message: Pick<Message, 'role' | 'text' | 'toolUses' | 'toolResults'>): boolean {
+  return (
+    message.role === 'user' &&
+    message.text.startsWith(NOTE_PREFIX) &&
+    message.toolUses.length === 0 &&
+    (message.toolResults ?? []).length === 0
+  );
+}
+
+/**
+ * The compacted transcript with the note inserted after the pinned first
+ * message, and every earlier compaction's note taken out.
+ *
+ * Each compaction used to insert its note and leave the previous ones where
+ * they were. Since the notes all go in at the same place, they piled up into a
+ * block of them: a session on this machine held three in a row by 2026-11-08
+ * (`c_mw8h6x3q`, `c_mw8es3gb`, `c_mw89d319`), and they are user-role messages,
+ * so the chat showed them as things the user had said. One note is all the
+ * model needs — the paths in it do not change between compactions of a
+ * session, and `compactionNote`'s `earlier` line says the superseded
+ * snapshots are still on disk.
+ */
 export function withCompactionNote(messages: readonly Message[], note: string): Message[] {
   const noteMessage: Message = { role: 'user', text: note, toolUses: [] };
-  if (messages.length === 0) return [noteMessage];
-  return [messages[0]!, noteMessage, ...messages.slice(1)];
+  const kept = messages.filter((message) => !isCompactionNote(message));
+  if (kept.length === 0) return [noteMessage];
+  return [kept[0]!, noteMessage, ...kept.slice(1)];
+}
+
+/** How many earlier compaction notes a transcript carries. */
+export function countCompactionNotes(messages: readonly Message[]): number {
+  return messages.reduce((n, message) => (isCompactionNote(message) ? n + 1 : n), 0);
 }
 
 /**
@@ -642,11 +700,15 @@ export function rechain(messages: readonly SessionMessage[]): SessionMessage[] {
   return out;
 }
 
-/** The same insertion over the host's own compacted transcript (its summary comes first). */
+/**
+ * The same insertion, and the same clearing of earlier notes, over the host's
+ * own compacted transcript (its summary comes first).
+ */
 export function withCompactionNoteSession(messages: readonly SessionMessage[], note: string): SessionMessage[] {
   const noteMessage: SessionMessage = { role: 'user', text: note, toolUses: [] };
-  if (messages.length === 0) return [noteMessage];
-  return [messages[0]!, noteMessage, ...messages.slice(1)];
+  const kept = messages.filter((message) => !isCompactionNote(message));
+  if (kept.length === 0) return [noteMessage];
+  return [kept[0]!, noteMessage, ...kept.slice(1)];
 }
 
 /**
@@ -1084,6 +1146,41 @@ function percent(ratio: number): string {
   return `${Math.round(ratio * 100)}%`;
 }
 
+/**
+ * Whether a prompt is the person's own question, the only kind worth searching
+ * the archive for. Everything else — the `/compact` the plugin submits when
+ * the host refuses `$.session.compact()`, a scheduled or looped prompt, a
+ * task notification, a peer's message — is machinery talking, and its wording
+ * matches the archive by accident rather than by subject.
+ *
+ * An allow-list would be wrong here: the host stamps origins this plugin's
+ * checked-in declarations (Claude Code 2.1.274) do not name yet, and it runs
+ * on 2.1.268, where `origin` may be absent altogether. An unknown or missing
+ * origin therefore keeps retrieval, and only the kinds known not to be a
+ * person turn it off. `rehydrateForPrompt` refuses the command envelope by its
+ * text as well, so the `/compact` case is covered on a host with no origin.
+ */
+export function personAsked(origin: { kind?: string } | undefined): boolean {
+  const kind = origin?.kind;
+  if (!kind) return true;
+  return !MACHINE_ORIGINS.has(kind);
+}
+
+const MACHINE_ORIGINS = new Set([
+  'sdk',
+  'task-notification',
+  'scheduled-trigger',
+  'peer',
+  'peer-send-message',
+  'projects-relay',
+  'channel',
+  'coordinator',
+  'observer',
+  'observer-activity',
+  'auto-continuation',
+  'plugin',
+]);
+
 export const register: Register = (on: On, options: PluginOptions) => {
   const configured = resolveLosslessCompactConfig(options);
   let compacting = false;
@@ -1217,6 +1314,8 @@ export const register: Register = (on: On, options: PluginOptions) => {
           const home = (await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE'));
           const dirs = [await $.session.cwd(), await projectRoot($, roots)];
           const rawLogPath = await rawSessionLogPath(engineFs($), home, dirs, sessionId);
+          // Counted before the insertion, which is what takes them out.
+          const earlier = countCompactionNotes(result.messages);
           const details = {
             at,
             compactionId: result.report.compactionId,
@@ -1225,6 +1324,7 @@ export const register: Register = (on: On, options: PluginOptions) => {
             archiveDir: root,
             ...(rawLogPath ? { rawLogPath } : {}),
             ...(classifierNote ? { classifierNote } : {}),
+            ...(earlier > 0 ? { earlier } : {}),
           };
           messages = toSessionMessages(event.messages, withCompactionNote(result.messages, compactionNote(details)));
           fallbackNote = compactionNote({ ...details, summarized: true });
@@ -1267,6 +1367,7 @@ export const register: Register = (on: On, options: PluginOptions) => {
 
   on('prompt.submit', async ($, event, next) => {
     if (!configured.autoRetrieve || configured.retrieveBudgetChars === 0) return next(event);
+    if (!personAsked(event.origin)) return next(event);
     try {
       const sessionId = await $.session.id();
       const archive = new FileArchive(engineFs($), { root: await archiveRoot($, configured.archiveDir, roots) });
