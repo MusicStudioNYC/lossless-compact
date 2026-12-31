@@ -23,6 +23,7 @@ export * from './archive/types.js';
 export * from './archive/memory-store.js';
 export * from './archive/file-store.js';
 export * from './engine/optimize.js';
+export * from './engine/digest.js';
 export * from './engine/rehydrate.js';
 
 // Node-only helpers (transcript loading, evals) are imported from

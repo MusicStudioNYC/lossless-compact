@@ -115,11 +115,20 @@ result structure is always preserved. If the classifier fails or is unsure,
 content stays.
 
 Before compacting, the exact transcript is written to
-`.lossless-compact/snapshots/<session>/<compaction>.json`, and one note is inserted
-after the first message telling the model what was removed and where the
-snapshot, the archive and the raw Claude Code session log
+`.lossless-compact/snapshots/<session>/<compaction>.json`. What stays in
+context goes, word for word, into the one message Claude Code hides from the
+chat: its own compaction summary. In front of it the model is told what was
+removed and where the snapshot, the archive and the raw Claude Code session log
 (`~/.claude/projects/…/<session>.jsonl`, which compaction never modifies) are,
 so it can grep or read any removed message itself.
+
+**Nothing is added to the chat.** No note appears in it and no message is
+repeated; you see Claude Code's own "Compacted" and carry on. This needs a
+Claude Code with the `session.append` hook event (checked on 2.1.354 and
+2.1.358). An older one (2.1.268) can only take the conversation back by
+repeating it in the chat, so there the plugin archives everything, leaves the
+summary and its timing to Claude Code, and asks that the summary name the
+files. Update Claude Code to compact word for word.
 
 ## How it compares
 
@@ -215,8 +224,8 @@ not exist before that.
    reports `hooks modules unchanged`). In the VS Code extension every chat tab
    is its own `claude` process, so open a new chat (or resume the old session
    in one). In a tab without the plugin, `/compact` is Claude Code's own
-   summary — a minute or more on a large context, and no `[lossless-compact]` note
-   afterwards.
+   summary — a minute or more on a large context, and `/lossless` is not a command
+   there.
 
 Or from a checkout, for one session: `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1 claude --plugin-dir .`
 
@@ -225,12 +234,15 @@ holds `compactAtTokens` tokens (default 120,000 — a count, so "big" does not
 move when the model's window does; `compactAtPercent` is an optional second
 trigger, off by default), and every compaction — yours, Claude Code's own
 near the limit, or the plugin's — goes through the same hook, so none of
-them summarize. `/lossless` shows the plugin's usage and archive state.
+them summarize. In the app and the VS Code extension the host lets a plugin
+compact only through `/compact`, so the plugin's own shows up as one; it is
+sent only when at least `minReductionRatio` could be removed, and never
+because a subagent finished. `/lossless` shows the plugin's usage and archive state.
 
 Without a `TYPESAFE_API_KEY` the plugin runs the local ruleset —
 no model, no network, ~200 ms on a 300k-token transcript — and says so once
 per place it matters: a dim line at session start (terminal), a line under
-`Classifier:` in `/lossless`, and a line in the compaction note, each with
+`Classifier:` in `/lossless`, and a line in what the model is told, each with
 the honest figure (on the eval the ruleset leaves 3 of 6 must-keep results in
 place verbatim where Jev keeps 6 of 6; everything is archived either way).
 Choosing `classifier: ruleset` outright gets no such line. With a key (env var, settings
@@ -240,16 +252,14 @@ transcript (and the toast): `lossless-compact: ~242k → 203k tokens (16%
 smaller); archived 219 old tool results, nothing summarized · /lossless to
 browse or restore`, or `lossless-compact: used Claude's built-in summary
 instead (…)` when it could not remove enough or something failed — in that
-case the note still goes into the summarized transcript, since the archive
-and the snapshot were written first. Automatic retrieval says what it brought
+case a note under the summary, in the same hidden message, says where the
+archive and the snapshot are, since both were written first. Automatic retrieval says what it brought
 back the same way: `lossless-compact: recalled 2 archived results into this
 prompt: Read src/a.ts, Bash "npm test" (~3.1k tokens)`. The full report —
 action and protection counts, every per-call classifier score, archive ids —
 is behind the `verbose` option; `/lossless` shows the last compaction either
-way. The VS Code extension shows no toasts at all (the
-host runs it as a headless session), so the note's second line carries the
-same facts: `Classifier: jev · ~76,677→35,607 tokens (54% fewer) · 145→102
-messages · 894 ms.`
+way. The app and the VS Code extension show neither the line nor a toast (the
+host runs them as headless sessions), so `/lossless` is where to look there.
 
 When the classifier keeps *none* of five or more results it scored — either
 a wrong threshold or a stretch of the session whose tool output really was
@@ -319,10 +329,10 @@ Archive ids appear in the stubs the model sees, e.g.
 | `preserveRecentMessages` | 6 | Newest messages never touched |
 | `sketches` | true | Show the classifier a tool-aware sketch of each result |
 | `redact` | true | Replace keys, tokens and passwords before anything is sent to a classifier |
-| `markRemovedCalls` | false | Marker in a message whose tool calls were archived. Off because the app shows each one as a chat message; the compaction note says it once instead |
+| `markRemovedCalls` | false | Marker in a message whose tool calls were archived. Off because the app shows each one as a chat message; the model is told once instead, in the hidden summary message |
 | `archiveDir` | `.lossless-compact` | Where the archive and snapshots live: relative to the git repository's root (the working directory outside a repo, never inside `public_html`, `htdocs` or `wwwroot`), or absolute |
 | `snapshot` | true | Write the exact pre-compaction transcript to `.lossless-compact/snapshots/` |
-| `noteRemoved` | true | Insert one message into the compacted transcript saying what was removed and where the snapshot, archive and raw session log are. One, not one per compaction: a new note replaces the previous session's |
+| `noteRemoved` | true | Tell the model what was removed and where the snapshot, archive and raw session log are, in the hidden summary message (never one of its own) |
 | `verbose` | false | Log the full compaction report (actions, protections, every per-call classifier score) and archive ids; off, each compaction or retrieval logs one plain line |
 | `autoRetrieve` / `retrieveBudgetChars` | true / 2000 | Search the archive before a prompt **the person wrote** (never a slash-command envelope, a schedule or a peer) and hand the model the best exact matches, at most two. It fires often, so the budget is small; `autoRetrieve: false` turns it off |
 | `compactAtTokens` | 120000 | Live context size that triggers auto-compaction (0 = off) |
