@@ -1,6 +1,7 @@
 import type { On, PluginOptions, Register, SessionCompactResult, SessionMessage, TurnCompleteInput } from 'claude-code';
 
 import { FileArchive, type TextFs } from '../src/archive/file-store.js';
+import { MemoryArchive } from '../src/archive/memory-store.js';
 import type { ArchiveRecord, ArchiveStore } from '../src/archive/types.js';
 import type { ActionDecision } from '../src/core/actions.js';
 import { RulesetClassifier } from '../src/classifiers/ruleset.js';
@@ -9,6 +10,7 @@ import type { Classifier } from '../src/classifiers/types.js';
 import { reductionRatio } from '../src/compact.js';
 import { buildLedger, eventTokens } from '../src/core/events.js';
 import { findConstraints } from '../src/core/rules.js';
+import { conversationDigest, digestIds, HOST_SUMMARY } from '../src/engine/digest.js';
 import { optimize, type OptimizeReport, type OptimizeResult } from '../src/engine/optimize.js';
 import { REHYDRATION_PREFACE, rehydrateForPrompt } from '../src/engine/rehydrate.js';
 import { estimateTokens } from '../src/state.js';
@@ -59,7 +61,7 @@ export type LosslessCompactConfig = HookConfig & {
   compactAtTokens: number;
   /** Write the exact pre-compaction transcript under `.lossless-compact/snapshots/`. */
   snapshot: boolean;
-  /** Insert a note into the compacted transcript saying where the full history is. */
+  /** Tell the model, in the hidden summary message, what was removed and where the full history is. */
   noteRemoved: boolean;
   /**
    * Log the full compaction report and every per-call classifier decision to
@@ -473,6 +475,49 @@ export async function writeSnapshot(
   return [manifest, ...written];
 }
 
+/** The messages `writeSnapshot` stored, or undefined when they are not all there. */
+export async function readSnapshot(
+  fs: TextFs,
+  root: string,
+  sessionId: string,
+  compactionId: string,
+): Promise<Message[] | undefined> {
+  const dir = `${root.replace(/[\\/]+$/, '')}/snapshots/${encodeURIComponent(sessionId)}`;
+  type Stored = { messages?: Message[] | number; parts?: string[] };
+  try {
+    const manifest = JSON.parse(await fs.read(`${dir}/${compactionId}.json`)) as Stored;
+    if (Array.isArray(manifest.messages)) return manifest.messages;
+    const messages: Message[] = [];
+    for (const part of manifest.parts ?? []) {
+      messages.push(...((JSON.parse(await fs.read(`${dir}/${part}`)) as Stored).messages as Message[]));
+    }
+    return messages.length > 0 && messages.length === manifest.messages ? messages : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** What a lossless compaction kept is stored beside its snapshot, under this id. */
+const keptId = (compactionId: string): string => `${compactionId}.kept`;
+
+/**
+ * The transcript with an earlier compaction's digest turned back into the
+ * messages it was written from. Read as text it would be one enormous user
+ * message: nothing in it could be evicted any more, and each compaction would
+ * wrap the last one's digest in its own. When the copy is gone the digest
+ * stays as it is, so nothing is ever lost here.
+ */
+export async function unpackDigest(
+  fs: TextFs,
+  root: string,
+  messages: readonly SessionMessage[],
+): Promise<SessionMessage[]> {
+  const first = messages[0];
+  const ids = first?.role === 'user' ? digestIds(first.text) : undefined;
+  const kept = ids && (await readSnapshot(fs, root, ids.sessionId, keptId(ids.compactionId)));
+  return kept ? [...(kept as SessionMessage[]), ...messages.slice(1)] : [...messages];
+}
+
 /**
  * Where Claude Code keeps this session's raw log, if it can be found from the
  * sandbox. Its folder is named after the directory the session *started* in,
@@ -569,79 +614,70 @@ export async function archiveRoot($: RootHost, archiveDir: string, roots: Map<st
   return /^([A-Za-z]:)?[\\/]/.test(dir) ? dir : `${await projectRoot($, roots)}/${dir}`;
 }
 
-/**
- * The one message inserted into a compacted transcript: what was removed and
- * exactly where the full history is. Nothing in it claims the removed
- * content is still present.
- */
-export function compactionNote(details: {
+export interface NoteDetails {
   at: string;
   compactionId: string;
   report: OptimizeReport;
   snapshotPath?: string;
   archiveDir: string;
   rawLogPath?: string;
-  /** True when Claude Code's built-in summary replaced the transcript after all (a fallback). */
-  summarized?: boolean;
   /** `noKeyNotice`: why the ruleset ran, when it ran for want of a key. */
   classifierNote?: string;
-  /**
-   * How many earlier compaction notes this one replaces. Their snapshots are
-   * still on disk, so the note says where to find them rather than leaving
-   * them stacked above it.
-   */
-  earlier?: number;
-}): string {
-  const { tokens, messages, classifier, ms } = details.report;
-  const removed = archivedUnits(details.report);
-  const units = `${removed} tool interaction${removed === 1 ? '' : 's'} (~${tokens.archived.toLocaleString('en-US')} tokens)`;
-  // The toast never renders in the VS Code extension (the host runs it as a headless
-  // session), so the note is the one place the user can see what ran and how it went.
-  const fewer = tokens.before > 0 ? Math.round((1 - tokens.after / tokens.before) * 100) : 0;
-  const outcome = details.summarized
-    ? `Classifier: ${classifier} · ${ms} ms (its ~${tokens.before.toLocaleString('en-US')}→${tokens.after.toLocaleString('en-US')} token result was replaced by the summary).`
-    : `Classifier: ${classifier} · ~${tokens.before.toLocaleString('en-US')}→${tokens.after.toLocaleString('en-US')} tokens (${fewer}% fewer) · ${messages.before}→${messages.after} messages · ${ms} ms.`;
-  const lines = [
-    details.summarized
-      ? `[lossless-compact] This conversation was compacted at ${details.at} by Claude Code's built-in summary; the message above is a paraphrase, not the original text. Before the summary was written, lossless-compact (compaction ${details.compactionId}) archived ${units} verbatim${
-          details.snapshotPath ? ' and saved the exact pre-compaction transcript' : ''
-        }. If you need anything the summary lost, the full history is on disk:`
-      : `[lossless-compact] This conversation was compacted at ${details.at} (compaction ${details.compactionId}): ${units} were removed from the active context and archived verbatim. Nothing was summarized or paraphrased; user and assistant messages are untouched, so an assistant message may describe a tool call whose call and result are no longer shown: that work was done, and its output is in the archive. If you need any removed message, the full history is on disk:`,
-    outcome,
-  ];
+}
+
+function removedUnits({ report }: NoteDetails): string {
+  const removed = archivedUnits(report);
+  return `${removed} tool interaction${removed === 1 ? '' : 's'} (~${report.tokens.archived.toLocaleString('en-US')} tokens)`;
+}
+
+/** Where everything a compaction took out can be read back, one line each. */
+function historyLines(details: NoteDetails): string[] {
+  const lines: string[] = [];
   if (details.classifierNote) lines.push(details.classifierNote);
   if (details.snapshotPath) {
-    lines.push(`- Exact pre-compaction transcript (JSON array of messages): ${details.snapshotPath} — grep it, or read a slice.`);
+    lines.push(
+      `- Exact pre-compaction transcript (JSON array of messages): ${details.snapshotPath} — grep it, or read a slice. Earlier compactions' are in the same folder.`,
+    );
   }
   lines.push(
-    details.summarized
-      ? `- Every archived item, with the reason it was removed: ${details.archiveDir}/archive/ — grep for a file path, an error line or a value there to find the record and its id (e_…).`
-      : `- Every archived item, with the reason it was removed: ${details.archiveDir}/archive/ — a stub in this transcript names its id (e_…); grep for that id under ${details.archiveDir}/archive to find the record.`,
+    `- Every archived item, with the reason it was removed: ${details.archiveDir}/archive/ — grep for a file path, an error line, a value or an id (e_…) there to find the record.`,
   );
   if (details.rawLogPath) {
     lines.push(`- Raw Claude Code session log, never modified by compaction: ${details.rawLogPath}`);
   }
-  if (details.earlier && details.earlier > 0) {
-    lines.push(
-      `This note replaces ${details.earlier} from earlier compaction${details.earlier === 1 ? '' : 's'} of this session; nothing of theirs was lost, their snapshots sit beside this one under ${details.archiveDir}/snapshots/.`,
-    );
-  }
   lines.push('The user can also run /lossless why <id>, /lossless show <id> or /lossless restore <id>.');
-  return lines.join('\n');
+  return lines;
+}
+
+/** What the digest of a lossless compaction says besides the conversation: what left it, and where that is. */
+export function digestNotes(details: NoteDetails): string[] {
+  const { tokens, classifier, ms } = details.report;
+  const fewer = tokens.before > 0 ? Math.round((1 - tokens.after / tokens.before) * 100) : 0;
+  return [
+    `Compacted at ${details.at}: ${removedUnits(details)} were taken out and archived verbatim. If you need any of it, the full history is on disk:`,
+    `Classifier: ${classifier} · ~${tokens.before.toLocaleString('en-US')}→${tokens.after.toLocaleString('en-US')} tokens (${fewer}% fewer) · ${ms} ms.`,
+    ...historyLines(details),
+  ];
 }
 
 /**
- * The opening of every compaction note, the one part of it that never varies:
- * how an earlier compaction's note is recognised in a transcript being
- * compacted again. Both shapes (lossless and summarized) start with it.
+ * The opening of the note under a built-in summary. Up to 0.7.2 the note was a
+ * message of its own, which the app drew as something the user had said; those
+ * are recognised by it and left behind when a session they are in is compacted.
  */
 const NOTE_PREFIX = '[lossless-compact] This conversation was compacted';
 
-/**
- * A note left by an earlier compaction of this session. It is matched on its
- * own opening rather than on identity because by now it has been through the
- * engine and back as ordinary message text.
- */
+/** What goes under Claude Code's built-in summary, in the same hidden message, after a fallback. */
+export function compactionNote(details: NoteDetails): string {
+  return [
+    `${NOTE_PREFIX} at ${details.at} by Claude Code's built-in summary; the text above is a paraphrase, not the original. Before it was written, lossless-compact (compaction ${details.compactionId}) archived ${removedUnits(details)} verbatim${
+      details.snapshotPath ? ' and saved the exact pre-compaction transcript' : ''
+    }. If you need anything the summary lost, the full history is on disk:`,
+    ...historyLines(details),
+  ].join('\n');
+}
+
+/** A note an earlier version left in the transcript as a message of its own. */
 export function isCompactionNote(message: Pick<Message, 'role' | 'text' | 'toolUses' | 'toolResults'>): boolean {
   return (
     message.role === 'user' &&
@@ -651,64 +687,106 @@ export function isCompactionNote(message: Pick<Message, 'role' | 'text' | 'toolU
   );
 }
 
-/**
- * The compacted transcript with the note inserted after the pinned first
- * message, and every earlier compaction's note taken out.
- *
- * Each compaction used to insert its note and leave the previous ones where
- * they were. Since the notes all go in at the same place, they piled up into a
- * block of them: a session on this machine held three in a row by 2026-11-08
- * (`c_mw8h6x3q`, `c_mw8es3gb`, `c_mw89d319`), and they are user-role messages,
- * so the chat showed them as things the user had said. One note is all the
- * model needs — the paths in it do not change between compactions of a
- * session, and `compactionNote`'s `earlier` line says the superseded
- * snapshots are still on disk.
- */
-export function withCompactionNote(messages: readonly Message[], note: string): Message[] {
-  const noteMessage: Message = { role: 'user', text: note, toolUses: [] };
-  const kept = messages.filter((message) => !isCompactionNote(message));
-  if (kept.length === 0) return [noteMessage];
-  return [kept[0]!, noteMessage, ...kept.slice(1)];
+/** The messages without any earlier compaction's note: its own message, or the end of a built-in summary. */
+export function withoutNotes(messages: readonly SessionMessage[]): SessionMessage[] {
+  return messages
+    .filter((message) => !isCompactionNote(message))
+    .map((message) => {
+      const at = message.text.startsWith(HOST_SUMMARY) ? message.text.lastIndexOf(`\n\n${NOTE_PREFIX}`) : -1;
+      return at < 0 ? message : { ...message, text: message.text.slice(0, at) };
+    });
 }
 
-/** How many earlier compaction notes a transcript carries. */
-export function countCompactionNotes(messages: readonly Message[]): number {
-  return messages.reduce((n, message) => (isCompactionNote(message) ? n + 1 : n), 0);
-}
+/* ---------------------------------------------- the hidden summary message */
 
 /**
- * The compacted transcript with every engine handle removed. A message handed
- * back with its handle "stands as the engine has it" — its own record, with
- * its original parent link — and on `--resume` Claude Code 2.1.278 rebuilds
- * the conversation by walking those links from the newest message: the first
- * kept message after an evicted one leads straight back into the pre-boundary
- * log, and the whole compaction is undone (seen live: the second /compact of
- * a resumed session saw every archived read again, twice). Handle-less
- * messages are built afresh by the host and chained after the boundary. The
- * price is the kept assistant messages' thinking blocks, which a summary loses
- * too.
+ * The rows `session.append` reports, as far as this module reads them. The
+ * event is newer than the checked-in declarations (Claude Code 2.1.274).
  */
-export function rechain(messages: readonly SessionMessage[]): SessionMessage[] {
-  const out: SessionMessage[] = [];
-  for (const message of messages) {
-    const { handle: _handle, ...rest } = message;
-    // A thinking-only assistant message is nothing without its handle; the
-    // host would store it as "(no content)".
-    if (rest.text.trim().length === 0 && rest.toolUses.length === 0 && (rest.toolResults ?? []).length === 0) continue;
-    out.push(rest);
+interface AppendedRow {
+  door: string;
+  agentId?: string;
+  message: { type: string; content: readonly { type: string; text?: string }[] };
+}
+
+/** The doors heard: the summary's own, and the two every prompt comes through, which prove the event exists here. */
+const HEARD_DOORS = ['compaction', 'prompt', 'queue'];
+
+/** The oldest release `session.append` was checked on; an older one proves it by raising the event. */
+const APPEND_VERSION = [2, 1, 354] as const;
+
+/** Whether `version` (`2.1.358`) is a release known to raise `session.append`. */
+export function raisesAppend(version: string): boolean {
+  const parts = version.split(/[.-]/).map(Number);
+  for (const [i, wanted] of APPEND_VERSION.entries()) {
+    const part = parts[i];
+    if (part === undefined || Number.isNaN(part)) return false;
+    if (part !== wanted) return part > wanted;
   }
-  return out;
+  return true;
+}
+
+/** Claude Code's version, or '' on a release too old to say (2.1.268). */
+async function hostVersion($: { session: { id: () => Promise<string>; version?: () => Promise<{ version: string }> } }): Promise<string> {
+  try {
+    return (await $.session.version!()).version;
+  } catch {
+    return '';
+  }
 }
 
 /**
- * The same insertion, and the same clearing of earlier notes, over the host's
- * own compacted transcript (its summary comes first).
+ * Where the newest messages start that Claude Code is left to keep as they
+ * are: the last `wanted`, or further back when that would part a tool's result
+ * from its call. Never the first message, which may be a digest.
  */
-export function withCompactionNoteSession(messages: readonly SessionMessage[], note: string): SessionMessage[] {
-  const noteMessage: SessionMessage = { role: 'user', text: note, toolUses: [] };
-  const kept = messages.filter((message) => !isCompactionNote(message));
-  if (kept.length === 0) return [noteMessage];
-  return [kept[0]!, noteMessage, ...kept.slice(1)];
+export function tailStart(messages: readonly Message[], wanted = 4): number {
+  let start = Math.max(1, messages.length - wanted);
+  for (; start > 1; start--) {
+    const tail = messages.slice(start);
+    const calls = new Set(tail.flatMap((message) => message.toolUses.map((use) => use.tool_use_id)));
+    if (tail.every((message) => (message.toolResults ?? []).every((result) => calls.has(result.tool_use_id)))) break;
+  }
+  return start;
+}
+
+/**
+ * What Claude Code is asked to compact in a lossless compaction: a stand-in for
+ * the history and the newest messages. Its summary is thrown away, so there is
+ * nothing to spend a minute summarizing (0.6 s instead of 60 s measured), and
+ * a result returned untouched is the only one it stores without repeating the
+ * kept messages in the chat.
+ */
+const STAND_IN: readonly SessionMessage[] = [
+  { role: 'user', text: '(The conversation so far is stored separately.)', toolUses: [] },
+  { role: 'assistant', text: 'Understood.', toolUses: [] },
+];
+
+/** Read only if the digest never reaches the summary message, so it says where the conversation is. */
+function standInSummary(snapshotPath: string | undefined): string {
+  const where = snapshotPath
+    ? `The conversation so far is stored word for word in ${snapshotPath}. Read it before continuing.`
+    : 'The conversation so far is stored separately.';
+  return `Do not summarize. Reply with exactly this and nothing else: <summary>${where}</summary>`;
+}
+
+/** Drops every result it may, so its outcome is the most a compaction could remove. */
+const DROPS_ALL: Classifier = {
+  name: 'ceiling',
+  score: async (candidates) => ({
+    scores: new Map(candidates.map((call) => [call.id, { keepCall: 0, keepResult: 0 }])),
+    stats: { requests: 0, stateTokens: 0, stateStage: '', ms: 0, unscored: [] },
+  }),
+};
+
+/**
+ * The largest share of the context any classifier could remove, worked out
+ * locally. The plugin's own `/compact` shows in the chat, so it is not worth
+ * sending one that can only end in "nothing to compact yet".
+ */
+export async function mostRemovable(messages: readonly SessionMessage[], config: LosslessCompactConfig): Promise<number> {
+  const { result } = await optimizeSession(messages, config, DROPS_ALL, new MemoryArchive(), 'estimate');
+  return reductionRatio(result);
 }
 
 /**
@@ -1084,10 +1162,11 @@ async function answerCommand(
 /**
  * Starts a compaction the way this host allows: `$.session.compact()` between
  * turns, or where the host refuses that — the -p/SDK path, which is what the
- * VS Code and Cursor extensions run a session on ("compaction here runs
- * inside a turn (a /compact prompt)") — the `/compact` command, queued for
- * when the session is idle. The same `session.compact` event either way, so
- * neither summarizes.
+ * apps and the VS Code and Cursor extensions run a session on ("compaction here
+ * runs inside a turn (a /compact prompt)") — the `/compact` command, queued for
+ * when the session is idle. The same `session.compact` event either way, but
+ * the second arrives as `manual`, like one the person typed: `queued` says it
+ * is about to.
  */
 async function startCompaction(
   $: {
@@ -1096,12 +1175,14 @@ async function startCompaction(
     ui: { log: (text: string) => void };
   },
   verbose: boolean,
+  queued: () => void,
 ): Promise<void> {
   try {
     await $.session.compact();
   } catch (error) {
-    // Routine on the SDK path (every VS Code chat), so a diagnostic only.
+    // Routine on the SDK path (every app and VS Code chat), so a diagnostic only.
     if (verbose) $.ui.log(`lossless-compact: compacting through /compact instead (${error instanceof Error ? error.message : String(error)})`);
+    queued();
     await $.command.run({ command: 'compact' });
   }
 }
@@ -1184,6 +1265,12 @@ const MACHINE_ORIGINS = new Set([
 export const register: Register = (on: On, options: PluginOptions) => {
   const configured = resolveLosslessCompactConfig(options);
   let compacting = false;
+  /** A `/compact` of the plugin's own is on its way; the host will call it `manual`. */
+  let ownQueued = false;
+  /** Whether this host has raised `session.append`: without it the summary message cannot be written. */
+  let hearsRows = false;
+  /** Per conversation (`main`, or a subagent's id): the summary about to be stored and what it becomes. */
+  const pending = new Map<string, { summary: string; text: string }>();
   const trigger = new AutoCompactTrigger(configured);
   let classifierName: string = configured.classifier;
   let classifierNote: string | undefined;
@@ -1252,17 +1339,65 @@ export const register: Register = (on: On, options: PluginOptions) => {
     }
   });
 
+  // `session.*` rather than `session.append`: a host without that event (2.1.268)
+  // refuses the whole module for naming it, and takes the pattern.
+  // @ts-expect-error the `door` key is newer than the checked-in declarations
+  on('session.*', { door: HEARD_DOORS }, async ($: unknown, row: AppendedRow, next: (row: AppendedRow) => Promise<unknown>) => {
+    hearsRows = true;
+    const loop = row.agentId ?? 'main';
+    const waiting = row.door === 'compaction' && row.message.type === 'user' ? pending.get(loop) : undefined;
+    if (!waiting) return next(row);
+    // The "Compacted" line comes through the same door, and the person sees that one.
+    const text = row.message.content.map((block) => (block.type === 'text' ? (block.text ?? '') : '')).join('\n');
+    if (text !== waiting.summary && !text.startsWith(HOST_SUMMARY)) return next(row);
+    pending.delete(loop);
+    return next({ ...row, message: { ...row.message, content: [{ type: 'text', text: waiting.text }] } });
+  });
+
+  /**
+   * Compaction. Whatever happens, what is returned is Claude Code's own result,
+   * untouched. A message handed back any other way, even one of its own with
+   * its handle, is stored under a new id and sent again, so the chat repeats
+   * the conversation, and a message of the plugin's shows as if the user had
+   * typed it. What the plugin has to say goes into the one message the host
+   * hides, its summary, as that is stored (`session.*` above).
+   */
   on('session.compact', async ($, event, next) => {
+    const loop = event.agentId ?? 'main';
+    pending.delete(loop);
+    // The plugin's own trigger asked for room the user did not: too little to
+    // remove is a reason to wait for the context to grow, never to summarize
+    // what was protected. A typed /compact and the host's own near-limit run
+    // still fall back — those need the room now.
+    const own = loop === 'main' && (event.trigger === 'plugin' || (event.trigger === 'manual' && (compacting || ownQueued)));
+    if (loop === 'main' && event.trigger === 'manual') ownQueued = false;
+
     // The archive and snapshot are on disk before any decision to fall back,
     // so the built-in summary still gets a note saying where they are.
-    let fallbackNote: string | undefined;
+    let details: NoteDetails | undefined;
     const fallback = async (reason: string): Promise<SessionCompactResult> => {
       safeNotify($, fallbackLine(reason, configured.verbose ? Number.POSITIVE_INFINITY : undefined));
+      const note = details && configured.noteRemoved ? compactionNote(details) : undefined;
+      if (!note) return next(event);
+      if (!canWrite) return next({ ...event, instructions: [event.instructions, `End the summary with this, copied exactly:\n${note}`].filter(Boolean).join('\n\n') });
       const built = await next(event);
-      if (!fallbackNote || built.skip !== undefined || !built.messages?.length) return built;
-      return { ...built, messages: withCompactionNoteSession(built.messages, fallbackNote) };
+      const summary = built.messages?.[0]?.text;
+      if (summary) pending.set(loop, { summary, text: `${summary}\n\n${note}` });
+      return built;
     };
+    let canWrite = false;
     try {
+      canWrite = hearsRows || raisesAppend(await hostVersion($));
+      const root = await archiveRoot($, configured.archiveDir, roots);
+      const transcript = await unpackDigest(engineFs($), root, event.messages);
+      if (event.trigger === 'precompute') {
+        // The host gets ahead on a summary it may need. It will only when too
+        // little can be removed; otherwise nothing of it would be used.
+        if (canWrite && (await mostRemovable(transcript, configured)) >= configured.minReductionRatio) {
+          return { skip: 'lossless-compact needs no summary ahead of time' };
+        }
+        return next(event);
+      }
       const sessionId = await $.session.id();
       const apiKey = await getApiKey($, configured);
       const fetchFn: HookFetch = async (url, init) => {
@@ -1272,9 +1407,11 @@ export const register: Register = (on: On, options: PluginOptions) => {
       const classifier = chooseClassifier(configured, fetchFn, apiKey);
       classifierName = classifier.name;
       classifierNote = noKeyNotice(configured, apiKey) ?? endpointNotice(configured, apiKey);
-      const root = await archiveRoot($, configured.archiveDir, roots);
       const archive = new FileArchive(engineFs($), { root });
-      let optimized = await optimizeSession(event.messages, configured, classifier, archive, sessionId);
+      const tail = event.messages.slice(tailStart(event.messages));
+      // The host keeps the newest messages as they are, so nothing in them may be evicted here.
+      const config = { ...configured, preserveRecentMessages: Math.max(configured.preserveRecentMessages ?? 6, tail.length) };
+      let optimized = await optimizeSession(transcript, config, classifier, archive, sessionId);
       const threshold = configured.keepThreshold ?? classifier.defaultThreshold ?? 0.5;
       // Upstream #53: a classifier that keeps nothing it scored is either
       // miscalibrated or right about a disposable stretch; a model that has
@@ -1283,62 +1420,48 @@ export const register: Register = (on: On, options: PluginOptions) => {
       let reviewed = false;
       const calibration = suspectCalibration(optimized.result.actions, optimized.result.report.classified);
       if (calibration.suspect && !(await trustedForSession($, sessionId))) {
-        const review = await reviewKeepNothing($, sessionId, event.messages, configured, optimized.result, threshold, calibration.best);
+        const review = await reviewKeepNothing($, sessionId, transcript, config, optimized.result, threshold, calibration.best);
         reviewed = true;
         $.ui.log(`lossless-compact: ${review.why}`);
         if (review.decision === 'keep') {
           const withKeeps = classifierWithKeeps(optimized.result.decisions, new Set(review.keep), `${classifier.name}+review`);
-          optimized = await optimizeSession(event.messages, configured, withKeeps, archive, sessionId);
+          optimized = await optimizeSession(transcript, config, withKeeps, archive, sessionId);
         } else if (review.decision === 'fallback') {
           distrust = review.why;
         }
       }
-      const { result } = optimized;
-      let { messages } = optimized;
+      const { result, messages } = optimized;
+      const { compactionId } = result.report;
       const ratio = reductionRatio(result);
       const summary = summarize(result);
       // The full report, the summary's figures and every per-call score are
       // diagnostics: behind `verbose`; the user gets one line below.
       if (configured.verbose) for (const line of [...reportLines(result.report), `summary: ${summary}`]) $.ui.log(line);
-      if (result.archived.length > 0 && (configured.snapshot || configured.noteRemoved)) {
-        const at = new Date().toISOString();
-        let snapshotPath: string | undefined;
-        if (configured.snapshot) {
-          try {
-            [snapshotPath] = await writeSnapshot(engineFs($), root, sessionId, result.report.compactionId, event.messages, at);
-          } catch (error) {
-            $.ui.log(`lossless-compact snapshot skipped (${error instanceof Error ? error.message : String(error)})`);
-          }
+      const at = new Date().toISOString();
+      let snapshotPath: string | undefined;
+      if (result.archived.length > 0 && configured.snapshot) {
+        try {
+          [snapshotPath] = await writeSnapshot(engineFs($), root, sessionId, compactionId, transcript, at);
+        } catch (error) {
+          $.ui.log(`lossless-compact snapshot skipped (${error instanceof Error ? error.message : String(error)})`);
         }
-        if (configured.noteRemoved) {
-          const home = (await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE'));
-          const dirs = [await $.session.cwd(), await projectRoot($, roots)];
-          const rawLogPath = await rawSessionLogPath(engineFs($), home, dirs, sessionId);
-          // Counted before the insertion, which is what takes them out.
-          const earlier = countCompactionNotes(result.messages);
-          const details = {
-            at,
-            compactionId: result.report.compactionId,
-            report: result.report,
-            ...(snapshotPath ? { snapshotPath } : {}),
-            archiveDir: root,
-            ...(rawLogPath ? { rawLogPath } : {}),
-            ...(classifierNote ? { classifierNote } : {}),
-            ...(earlier > 0 ? { earlier } : {}),
-          };
-          messages = toSessionMessages(event.messages, withCompactionNote(result.messages, compactionNote(details)));
-          fallbackNote = compactionNote({ ...details, summarized: true });
-        }
+      }
+      if (result.archived.length > 0 && configured.noteRemoved) {
+        const home = (await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE'));
+        const dirs = [await $.session.cwd(), await projectRoot($, roots)];
+        const rawLogPath = await rawSessionLogPath(engineFs($), home, dirs, sessionId);
+        details = {
+          at,
+          compactionId,
+          report: result.report,
+          ...(snapshotPath ? { snapshotPath } : {}),
+          archiveDir: root,
+          ...(rawLogPath ? { rawLogPath } : {}),
+          ...(classifierNote ? { classifierNote } : {}),
+        };
       }
       if (configured.verbose) for (const line of decisionLogLines(result)) $.ui.log(line);
       const tooLittle = ratio < configured.minReductionRatio;
-      // The plugin's own trigger (`plugin` in the terminal; `/compact` run
-      // from turn.complete on the SDK path, where `compacting` is held) asked
-      // for room the user did not: too little to remove is a reason to wait
-      // for the context to grow, never to summarize what was protected. A
-      // typed /compact and the host's own near-limit run still fall back —
-      // those need the room now.
-      const own = event.trigger === 'plugin' || compacting;
       try {
         await $.store.set(lastKey(sessionId), {
           at: new Date().toISOString(),
@@ -1358,8 +1481,26 @@ export const register: Register = (on: On, options: PluginOptions) => {
       }
       // The review's own line above says what was found and who decided.
       if (distrust) return fallback('the classifier kept nothing; see the review above');
+      if (!canWrite) return fallback('this version of Claude Code would repeat the kept messages in the chat; update it to compact word for word');
+
+      const built = await next({ ...event, messages: [...STAND_IN, ...tail], instructions: standInSummary(snapshotPath) });
+      const hidden = built.messages?.[0]?.text;
+      if (!hidden) return fallback(built.skip ?? 'Claude Code returned no compacted conversation');
+      const inPlace = new Set(built.messages!.map((message) => message.handle).filter(Boolean));
+      const moved = withoutNotes(messages.filter((message) => !message.handle || !inPlace.has(message.handle)));
+      if (configured.snapshot) {
+        try {
+          await writeSnapshot(engineFs($), root, sessionId, keptId(compactionId), moved, at);
+        } catch (error) {
+          $.ui.log(`lossless-compact: the next compaction will take this one as plain text (${error instanceof Error ? error.message : String(error)})`);
+        }
+      }
+      pending.set(loop, {
+        summary: hidden,
+        text: conversationDigest(moved, { sessionId, compactionId }, details ? digestNotes(details) : []),
+      });
       safeNotify($, compactedLine(result.report, reviewed));
-      return { messages: rechain(messages) };
+      return built;
     } catch (error) {
       return fallback(error instanceof Error ? error.message : String(error));
     }
@@ -1394,13 +1535,25 @@ export const register: Register = (on: On, options: PluginOptions) => {
   });
 
   on('turn.complete', async ($, event: TurnCompleteInput, next) => {
+    // A subagent's turn ends here too, in the middle of the main one, while
+    // `usage()` is the main conversation's: every subagent that finished could
+    // queue a /compact into the task that was waiting for it.
+    if (event.agentId) return next(event);
     // Upstream #35: take the lock before the first await.
     if (compacting) return next(event);
     compacting = true;
     try {
       const { context } = await $.session.usage();
-      if (trigger.due(context)) await startCompaction($, configured.verbose);
+      // On a host whose summary message cannot be written the plugin would only
+      // bring Claude Code's own summary forward, so that is left to its trigger.
+      if (trigger.due(context) && (hearsRows || raisesAppend(await hostVersion($)))) {
+        const root = await archiveRoot($, configured.archiveDir, roots);
+        const share = await mostRemovable(await unpackDigest(engineFs($), root, await $.session.messages()), configured);
+        if (share >= configured.minReductionRatio) await startCompaction($, configured.verbose, () => void (ownQueued = true));
+        else if (configured.verbose) $.ui.log(`lossless-compact: not compacting yet (${tooLittleReason(share, configured.minReductionRatio)})`);
+      }
     } catch (error) {
+      ownQueued = false;
       try {
         $.ui.log(`lossless-compact: auto-compact skipped (${error instanceof Error ? error.message : String(error)})`);
       } catch {

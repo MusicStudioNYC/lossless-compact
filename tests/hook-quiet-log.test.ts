@@ -1,16 +1,15 @@
-import type { On, SessionMessage } from 'claude-code';
 import { describe, expect, it } from 'vitest';
 import {
   compactedLine,
   describeRecord,
   fallbackLine,
-  register,
   resolveLosslessCompactConfig,
   retrievedLine,
   shortCount,
   tooLittleReason,
 } from '../hooks/lossless-compact.ts';
 import type { OptimizeReport } from '../src/engine/optimize.js';
+import { plugin, transcript } from './plugin-host.js';
 
 /** The figures of a real compaction (the one whose 4-page log prompted the quiet default). */
 function report(overrides: Partial<OptimizeReport> = {}): OptimizeReport {
@@ -108,92 +107,10 @@ describe('the one-liners', () => {
 
 /* ----------------------------------------------- the hooks, driven end to end */
 
-type Handler = (...args: unknown[]) => Promise<unknown>;
-
-/** Registers the plugin against a recorder and a fake host; what it logs and toasts is collected. */
-function plugin(options: Record<string, unknown>) {
-  const handlers = new Map<string, Handler>();
-  const on = ((name: string, a: unknown, b?: unknown) => {
-    handlers.set(name, (b ?? a) as Handler);
-  }) as unknown as On;
-  register(on, { classifier: 'ruleset', ...options });
-  const files = new Map<string, string>();
-  const logs: string[] = [];
-  const toasts: string[] = [];
-  const $ = {
-    // repo() as well: without it the archive root logs "git root unknown", a line the real host never draws.
-    session: { id: async () => 'sess-1', cwd: async () => '/proj', repo: async () => ({ root: '/proj' }) },
-    env: { get: async () => undefined },
-    settings: { read: async () => ({}) },
-    http: {
-      fetch: async () => {
-        throw new Error('no network in tests');
-      },
-    },
-    fs: {
-      read: async (path: string) => {
-        const text = files.get(path);
-        if (text === undefined) throw new Error(`ENOENT ${path}`);
-        return text;
-      },
-      write: async (path: string, text: string) => {
-        files.set(path, text);
-      },
-      exists: async (path: string) => files.has(path) || [...files.keys()].some((key) => key.startsWith(`${path}/`)),
-      list: async (dir: string) => {
-        const names = new Set<string>();
-        for (const key of files.keys()) if (key.startsWith(`${dir}/`)) names.add(key.slice(dir.length + 1).split('/')[0]!);
-        return [...names].map((name) => ({ name }));
-      },
-    },
-    // Trusted for the session, so a keep-nothing run does not stop to ask.
-    store: { get: async (key: string) => key.startsWith('lossless-compact:trust:'), set: async () => {} },
-    ui: {
-      log: (text: string) => logs.push(text),
-      toast: (text: string) => toasts.push(text),
-      ask: async () => {
-        throw new Error('headless');
-      },
-    },
-    model: {
-      fork: async () => null,
-      complete: async () => {
-        throw new Error('no model');
-      },
-    },
-  };
-  const run = (name: string, event: unknown, next: (e: unknown) => Promise<unknown>) => handlers.get(name)!($, event, next);
-  return { run, logs, toasts };
-}
-
-/** A session that read many big, unrelated files long ago: plenty to archive. */
-function transcript(): SessionMessage[] {
-  const messages: SessionMessage[] = [{ role: 'user', text: 'Tidy up the docs folder.', toolUses: [] }];
-  for (let i = 0; i < 12; i++) {
-    const id = `r${i}`;
-    messages.push({ role: 'assistant', text: '', toolUses: [{ tool_use_id: id, tool: 'Read', input: { file_path: `docs/page-${i}.md` } }] });
-    messages.push({
-      role: 'user',
-      text: '',
-      toolUses: [],
-      toolResults: [{ tool_use_id: id, text: `# Page ${i}\n${`lorem ipsum dolor sit amet ${i} `.repeat(400)}`, isError: false }],
-    });
-  }
-  for (let i = 0; i < 4; i++) {
-    messages.push({ role: 'user', text: `next step ${i}`, toolUses: [] });
-    messages.push({ role: 'assistant', text: `done ${i}`, toolUses: [] });
-  }
-  return messages;
-}
-
 describe('what the hooks leave in the transcript', () => {
   it('a compaction logs one line by default, and the full report with verbose', async () => {
-    const builtIn = async () => ({ messages: [] });
     const quiet = plugin({});
-    const compacted = (await quiet.run('session.compact', { trigger: 'manual', messages: transcript() }, builtIn)) as {
-      messages?: unknown[];
-    };
-    expect(compacted.messages?.length).toBeGreaterThan(0);
+    await quiet.compact(transcript());
     expect(quiet.logs).toHaveLength(1);
     expect(quiet.logs[0]).toMatch(
       /^lossless-compact: ~[\d.]+k → [\d.]+k? tokens \(\d+% smaller\); archived 12 old tool results, nothing summarized · \/lossless to browse or restore$/,
@@ -201,15 +118,15 @@ describe('what the hooks leave in the transcript', () => {
     expect(quiet.toasts).toEqual(quiet.logs);
 
     const verbose = plugin({ verbose: true });
-    await verbose.run('session.compact', { trigger: 'manual', messages: transcript() }, builtIn);
+    await verbose.compact(transcript());
     expect(verbose.logs.some((line) => line.startsWith('actions: '))).toBe(true);
     expect(verbose.logs.some((line) => line.startsWith('decisions'))).toBe(true);
     expect(verbose.logs.at(-1)).toBe(quiet.logs[0]);
   });
 
   it('a retrieval logs one line naming what came back', async () => {
-    const { run, logs } = plugin({});
-    await run('session.compact', { trigger: 'manual', messages: transcript() }, async () => ({ messages: [] }));
+    const { run, compact, logs } = plugin({});
+    await compact(transcript());
     logs.length = 0;
     let handed: { context?: string[] } | undefined;
     await run('prompt.submit', { text: 'what did docs/page-3.md say about lorem ipsum 3?', context: [] }, async (event) => {

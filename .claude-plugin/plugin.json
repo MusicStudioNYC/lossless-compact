@@ -1,6 +1,6 @@
 {
   "name": "lossless-compact",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "description": "Lossless compaction for Claude Code: nothing is summarized; everything removed is archived verbatim with provenance and restorable by id (Jev or a local ruleset). /lossless to inspect and restore.",
   "license": "MIT",
   "userConfig": {
@@ -54,7 +54,7 @@
     "markRemovedCalls": {
       "type": "boolean",
       "title": "Mark removed calls",
-      "description": "Append a note to an assistant message whose tool calls were archived, so later turns do not mistake narration for work still in context. Off by default: the app shows each marker as a chat message, and the compaction note already says this once.",
+      "description": "Append a note to an assistant message whose tool calls were archived, so later turns do not mistake narration for work still in context. Off by default: the app shows each marker as a chat message, and the hidden summary message already says this once.",
       "default": false
     },
     "autoRetrieve": {
@@ -78,7 +78,7 @@
     "noteRemoved": {
       "type": "boolean",
       "title": "Note where the history is",
-      "description": "Insert one message into the compacted transcript saying what was removed and where the snapshot, archive and raw session log are.",
+      "description": "Tell the model what was removed and where the snapshot, archive and raw session log are, in the summary message Claude Code hides from the chat.",
       "default": true
     },
     "verbose": {

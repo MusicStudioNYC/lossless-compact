@@ -5,16 +5,16 @@ import type { OptimizeReport } from '../src/engine/optimize.js';
 import {
   archiveRoot,
   compactionNote,
-  countCompactionNotes,
+  digestNotes,
   isCompactionNote,
   outsideWebRoot,
   personAsked,
   projectRoot,
   rawSessionLogPath,
-  rechain,
+  readSnapshot,
   suspectCalibration,
-  withCompactionNote,
-  withCompactionNoteSession,
+  tailStart,
+  withoutNotes,
   writeSnapshot,
 } from '../hooks/lossless-compact.js';
 
@@ -220,139 +220,85 @@ describe('archiveRoot', () => {
   });
 });
 
-describe('compactionNote / withCompactionNote', () => {
+const noteDetails = {
+  at: '2026-09-20T00:00:00.000Z',
+  compactionId: 'c_1',
+  report,
+  snapshotPath: 'C:/proj/.lossless-compact/snapshots/s1/c_1.json',
+  archiveDir: 'C:/proj/.lossless-compact',
+  rawLogPath: 'C:/Users/me/.claude/projects/c--proj/s1.jsonl',
+};
+
+describe('what the model is told about a compaction', () => {
   it('names what was removed and where every copy of the history is', () => {
-    const note = compactionNote({
-      at: '2026-09-20T00:00:00.000Z',
-      compactionId: 'c_1',
-      report,
-      snapshotPath: 'C:/proj/.lossless-compact/snapshots/s1/c_1.json',
-      archiveDir: 'C:/proj/.lossless-compact',
-      rawLogPath: 'C:/Users/me/.claude/projects/c--proj/s1.jsonl',
-    });
-    expect(note).toContain('4 tool interactions (~60 tokens) were removed');
-    expect(note).toContain('Classifier: ruleset · ~100→40 tokens (60% fewer) · 3→2 messages · 2 ms.');
+    const notes = digestNotes(noteDetails).join('\n');
+    expect(notes).toContain('4 tool interactions (~60 tokens) were taken out and archived verbatim');
+    expect(notes).toContain('Classifier: ruleset · ~100→40 tokens (60% fewer) · 2 ms.');
+    expect(notes).toContain('C:/proj/.lossless-compact/snapshots/s1/c_1.json');
+    expect(notes).toContain('C:/proj/.lossless-compact/archive/');
+    expect(notes).toContain('C:/Users/me/.claude/projects/c--proj/s1.jsonl');
+    expect(notes).toContain('/lossless restore <id>');
+  });
+
+  it('carries the no-key line only when given', () => {
+    expect(digestNotes(noteDetails).join('\n')).not.toContain('TypeSafe');
+    expect(digestNotes({ ...noteDetails, classifierNote: 'No TypeSafe key found: ruleset.' })).toContain('No TypeSafe key found: ruleset.');
+    expect(compactionNote({ ...noteDetails, classifierNote: 'No TypeSafe key found: ruleset.' })).toContain('No TypeSafe key found: ruleset.');
+  });
+
+  it('under a built-in summary it says that is a paraphrase, and still points at every copy', () => {
+    const note = compactionNote(noteDetails);
+    expect(note).toMatch(/built-in summary; the text above is a paraphrase/);
+    expect(note).toContain('(compaction c_1) archived 4 tool interactions (~60 tokens) verbatim and saved the exact pre-compaction transcript');
     expect(note).toContain('C:/proj/.lossless-compact/snapshots/s1/c_1.json');
-    expect(note).toContain('C:/proj/.lossless-compact/archive/');
-    expect(note).toContain('C:/Users/me/.claude/projects/c--proj/s1.jsonl');
-    expect(note).toContain('/lossless restore <id>');
-    expect(note).not.toMatch(/summar(y|ized) of/);
+    expect(compactionNote({ ...noteDetails, snapshotPath: undefined })).not.toContain('pre-compaction transcript');
   });
 
-  it('carries the no-key line right after the outcome, and only when given', () => {
-    const base = {
-      at: '2026-09-20T00:00:00.000Z',
-      compactionId: 'c_1',
-      report,
-      archiveDir: 'C:/proj/.lossless-compact',
-    };
-    expect(compactionNote(base)).not.toContain('No TypeSafe key');
-    const lines = compactionNote({ ...base, classifierNote: 'No TypeSafe key found: ruleset.' }).split('\n');
-    const outcome = lines.findIndex((line) => line.startsWith('Classifier: ruleset'));
-    expect(lines[outcome + 1]).toBe('No TypeSafe key found: ruleset.');
-  });
-
-  it('inserts the note after the pinned first message as a user message', () => {
-    const messages = withCompactionNote(
-      [
-        { role: 'user', text: 'first', toolUses: [] },
-        { role: 'assistant', text: 'second', toolUses: [] },
-      ],
-      'NOTE',
-    );
-    expect(messages.map((m) => m.text)).toEqual(['first', 'NOTE', 'second']);
-    expect(messages[1]!.role).toBe('user');
-  });
-
-  // Every compaction used to insert its note and leave the last one in place,
-  // and they all go in at the same spot: a session on this machine held three
-  // in a row by 2026-11-08, shown in the chat as things the user had said.
-  it('a new note replaces the notes earlier compactions left, however many', () => {
-    const older = `[lossless-compact] This conversation was compacted at 2026-11-08T20:01:41.351Z (compaction c_mw89d319): 17 tool interactions were removed.`;
-    const summarizedNote = `[lossless-compact] This conversation was compacted at 2026-11-18T12:50:57.797Z by Claude Code's built-in summary;`;
-    expect(isCompactionNote({ role: 'user', text: older, toolUses: [] })).toBe(true);
-    expect(isCompactionNote({ role: 'user', text: summarizedNote, toolUses: [] })).toBe(true);
-    // Not a note: the same words from the assistant, and a user message that
-    // merely quotes one while carrying a tool result.
-    expect(isCompactionNote({ role: 'assistant', text: older, toolUses: [] })).toBe(false);
-    expect(
-      isCompactionNote({ role: 'user', text: older, toolUses: [], toolResults: [{ tool_use_id: 't', text: 'x', isError: false }] }),
-    ).toBe(false);
-
-    const before = [
-      { role: 'user' as const, text: 'first', toolUses: [] },
-      { role: 'user' as const, text: older, toolUses: [] },
-      { role: 'user' as const, text: summarizedNote, toolUses: [] },
-      { role: 'assistant' as const, text: 'work', toolUses: [] },
-    ];
-    expect(countCompactionNotes(before)).toBe(2);
-    expect(withCompactionNote(before, 'NOTE').map((m) => m.text)).toEqual(['first', 'NOTE', 'work']);
-  });
-
-  it('the note says where the snapshots of the compactions it replaced are', () => {
-    const note = compactionNote({
-      at: '2026-09-20T00:00:00.000Z',
-      compactionId: 'c_2',
-      report,
-      archiveDir: 'C:/proj/.lossless-compact',
-      earlier: 2,
-    });
-    expect(note).toContain('replaces 2 from earlier compactions of this session');
-    expect(note).toContain('C:/proj/.lossless-compact/snapshots/');
-    expect(compactionNote({ at: '2026-09-20T00:00:00.000Z', compactionId: 'c_1', report, archiveDir: 'C:/proj/.lossless-compact' })).not.toContain(
-      'replaces',
-    );
-  });
-
-  it('the summarized variant says the summary is a paraphrase and still points at every copy', () => {
-    const note = compactionNote({
-      at: '2026-09-20T00:00:00.000Z',
-      compactionId: 'c_1',
-      report,
-      snapshotPath: 'C:/proj/.lossless-compact/snapshots/s1/c_1.json',
-      archiveDir: 'C:/proj/.lossless-compact',
-      summarized: true,
-    });
-    expect(note).toMatch(/built-in summary; the message above is a paraphrase/);
-    expect(note).toContain('archived 4 tool interactions (~60 tokens) verbatim and saved the exact pre-compaction transcript');
-    expect(note).toContain('Classifier: ruleset · 2 ms (its ~100→40 token result was replaced by the summary).');
-    expect(note).not.toContain('% fewer');
-    expect(note).toContain('C:/proj/.lossless-compact/snapshots/s1/c_1.json');
-    expect(note).toContain('C:/proj/.lossless-compact/archive/');
-    expect(note).not.toContain('Nothing was summarized');
-    // No stubs survive a summary, so it must not tell the model to look for one.
-    expect(note).not.toContain('a stub in this transcript');
-  });
-
-  it('rechain strips every engine handle and drops messages that are nothing without one', () => {
-    const messages = rechain([
-      { role: 'user', text: 'first', toolUses: [], handle: 'h1' },
-      { role: 'assistant', text: '', toolUses: [], handle: 'h2' }, // thinking only
-      { role: 'assistant', text: '', toolUses: [{ tool_use_id: 't1', tool: 'Read', input: {}, text: 'x' }], handle: 'h3' },
-      { role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: 't1', text: 'x', isError: false }], handle: 'h4' },
-      { role: 'user', text: 'NOTE', toolUses: [] },
+  it('leaves the notes earlier compactions wrote behind, whichever way they were stored', () => {
+    const note = compactionNote(noteDetails);
+    const own: SessionMessage = { role: 'user', text: note, toolUses: [] };
+    const summary: SessionMessage = { role: 'user', text: `This session is being continued from a previous conversation.\n\nSummary: x\n\n${note}`, toolUses: [] };
+    const quoting: SessionMessage = { role: 'user', text: `why do I see "${note}"?`, toolUses: [] };
+    expect(isCompactionNote(own)).toBe(true);
+    expect(isCompactionNote(quoting)).toBe(false);
+    expect(withoutNotes([summary, own, quoting]).map((m) => m.text)).toEqual([
+      'This session is being continued from a previous conversation.\n\nSummary: x',
+      quoting.text,
     ]);
-    expect(messages.map((m) => m.text)).toEqual(['first', '', '', 'NOTE']);
-    expect(messages.every((m) => !('handle' in m))).toBe(true);
-    expect(messages[1]!.toolUses[0]!.tool_use_id).toBe('t1');
-    expect(messages[2]!.toolResults![0]!.tool_use_id).toBe('t1');
+  });
+});
+
+describe('readSnapshot', () => {
+  it('reads back what writeSnapshot stored, in one file or in parts', async () => {
+    const fs = fakeFs();
+    const plain = session.map(({ handle: _handle, ...message }) => message);
+    await writeSnapshot(fs, '/a', 's1', 'c_1', session, 'now');
+    expect(await readSnapshot(fs, '/a', 's1', 'c_1')).toEqual(plain);
+    const big: SessionMessage[] = Array.from({ length: 6 }, (_, i) => ({ role: 'user', text: `${i}${'x'.repeat(1.2 * 1024 * 1024)}`, toolUses: [] }));
+    const paths = await writeSnapshot(fs, '/a', 's1', 'c_2', big, 'now');
+    expect(paths.length).toBeGreaterThan(2);
+    expect(await readSnapshot(fs, '/a', 's1', 'c_2')).toEqual(big);
+    // A missing part means a missing conversation: better none than some of it.
+    fs.files.delete(paths[2]!);
+    expect(await readSnapshot(fs, '/a', 's1', 'c_2')).toBeUndefined();
+    expect(await readSnapshot(fs, '/a', 's1', 'c_3')).toBeUndefined();
+  });
+});
+
+describe('tailStart', () => {
+  const text = (role: 'user' | 'assistant'): SessionMessage => ({ role, text: 'x', toolUses: [] });
+  const call = (id: string): SessionMessage => ({ role: 'assistant', text: '', toolUses: [{ tool_use_id: id, tool: 'Read', input: {} }] });
+  const outcome = (id: string): SessionMessage => ({ role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: id, text: 'r', isError: false }] });
+
+  it('leaves the newest four, and never the first message', () => {
+    expect(tailStart(Array.from({ length: 10 }, () => text('user')))).toBe(6);
+    expect(tailStart([text('user'), text('assistant')])).toBe(1);
+    expect(tailStart([text('user')])).toBe(1);
   });
 
-  it('withCompactionNoteSession inserts after the host summary, keeping the host messages as given', () => {
-    const summary = { role: 'assistant' as const, text: 'summary', toolUses: [], handle: 'h1' };
-    const recent = { role: 'user' as const, text: 'recent', toolUses: [], handle: 'h2' };
-    const messages = withCompactionNoteSession([summary, recent], 'NOTE');
-    expect(messages.map((m) => m.text)).toEqual(['summary', 'NOTE', 'recent']);
-    expect(messages[0]).toBe(summary);
-    expect(messages[2]).toBe(recent);
-    expect(withCompactionNoteSession([], 'NOTE').map((m) => m.text)).toEqual(['NOTE']);
-  });
-
-  it('withCompactionNoteSession also clears the notes earlier compactions left', () => {
-    const summary = { role: 'assistant' as const, text: 'summary', toolUses: [], handle: 'h1' };
-    const stale = { role: 'user' as const, text: '[lossless-compact] This conversation was compacted at X (compaction c_1): 2 tool interactions.', toolUses: [] };
-    const recent = { role: 'user' as const, text: 'recent', toolUses: [], handle: 'h2' };
-    expect(withCompactionNoteSession([summary, stale, recent], 'NOTE').map((m) => m.text)).toEqual(['summary', 'NOTE', 'recent']);
+  it('goes back far enough to keep every result with its call', () => {
+    const messages = [text('user'), text('assistant'), call('a'), call('b'), outcome('a'), outcome('b'), text('assistant'), text('user')];
+    expect(tailStart(messages)).toBe(2);
   });
 });
 

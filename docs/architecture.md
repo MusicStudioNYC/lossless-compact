@@ -115,6 +115,28 @@ into `public_html/themes`). Outside a repo it is the working directory, lifted
 above any `public_html`, `htdocs` or `wwwroot` in it. See `archiveRoot` in
 `hooks/lossless-compact.ts`.
 
+## Handing the conversation back
+
+Claude Code hides one row of a compacted conversation from the chat: the
+summary it writes itself. Every other row a `session.compact` hook hands back
+is stored under a new id, sent to the app and drawn again, whether or not it
+still has its engine handle. So the hook always returns core's own result as it
+got it, and what the plugin has to say goes into that one row as it is stored:
+
+1. `session.compact` runs the optimizer, writes the snapshot, and asks core to
+   compact only a stand-in plus the newest messages. Core keeps those in place
+   and its "summary" takes about a second, since there is nothing to summarize.
+2. `session.*` (heard for the `session.append` event) replaces that summary's
+   text with the digest: everything kept, word for word (`src/engine/digest.ts`).
+   After a fallback the summary stays and the note goes under it.
+3. The kept messages are also stored as JSON beside the snapshot
+   (`<compaction>.kept.json`). The next compaction reads the digest's ids and
+   starts from those messages again, so digests never nest and a tool result
+   kept once can still be evicted later.
+
+The pattern is `session.*` because Claude Code 2.1.268 refuses to load a module
+that names an event it does not have.
+
 ## Evals (`src/node/evals`, `npm run eval`)
 
 Datasets are directories of `transcript.json` (`Message[]`) plus optional
